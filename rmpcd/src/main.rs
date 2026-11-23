@@ -1,11 +1,11 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueHint};
 use rmpc_mpd::{
     commands::{IdleEvent, Status},
     mpd_client::{AlbumArtOrder, MpdClient},
@@ -43,6 +43,12 @@ mod subscribed_channels;
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Args {
+    /// Path to the config directory
+    #[arg(short, long, global = true, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    config: Option<PathBuf>,
+    /// Instance name, registers MPRIS as org.mpris.MediaPlayer2.mpd.<INSTANCE>
+    #[arg(short, long, value_parser = mpris::parse_instance)]
+    instance: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -125,7 +131,7 @@ fn init_logging(level: &str, log_to_stderr: bool) -> Result<(WorkerGuard, Option
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    Paths::init()?;
+    Paths::init(args.config)?;
 
     let _lock = match &args.command {
         Some(Command::Pkg { command }) => match command {
@@ -138,7 +144,7 @@ async fn main() -> Result<()> {
     match args.command {
         Some(Command::Init) => run_init()?,
         Some(Command::Pkg { command }) => pkg::run_pkg(command).await?,
-        None => run().await?,
+        None => run(args.instance).await?,
     }
 
     Ok(())
@@ -156,7 +162,9 @@ fn run_init() -> Result<()> {
     }
 
     let default_config = include_str!("../../assets/rmpcd/example_init.lua");
-    std::fs::write(&init_lua_path, default_config)?;
+    std::fs::write(&init_lua_path, default_config).with_context(|| {
+        format!("Failed to write default config to '{}'", init_lua_path.display())
+    })?;
 
     info!("Created default config at '{}'", init_lua_path.display());
 
@@ -186,7 +194,7 @@ fn run_init() -> Result<()> {
     Ok(())
 }
 
-async fn run() -> Result<()> {
+async fn run(instance: Option<String>) -> Result<()> {
     let start = std::time::Instant::now();
     let _log_guards = init_logging("debug", true)?;
 
@@ -273,7 +281,12 @@ async fn run() -> Result<()> {
     }));
 
     let enable_mpris = lua_config.get::<Option<bool>>("mpris")?.unwrap_or(false);
-    let tx = if enable_mpris { Some(mpris::setup(mpd.clone(), ctx.clone()).await?) } else { None };
+    let tx = if enable_mpris {
+        let identity = lua_config.get::<Option<String>>("mpris_identity")?;
+        Some(mpris::setup(mpd.clone(), ctx.clone(), instance, identity).await?)
+    } else {
+        None
+    };
 
     let inhibit_idle = lua_config.get::<Option<bool>>("inhibit_idle")?.unwrap_or(false);
     let inhibitor = if inhibit_idle {

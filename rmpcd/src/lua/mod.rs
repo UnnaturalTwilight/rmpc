@@ -43,7 +43,6 @@ pub fn create(
     lua.globals().raw_set("rmpcd", &rmpcd)?;
 
     install_lib(&lua, client, plugins)?;
-    install_builtins(&lua)?;
 
     Ok(lua)
 }
@@ -58,8 +57,18 @@ pub async fn eval_config(
     let plugins: Arc<RwLock<Vec<_>>> = Arc::new(RwLock::new(Vec::new()));
     let lua = create(Some(cfg_dir), &mpd, Some(&plugins))?;
 
-    let file = std::fs::read(cfg_dir.join("init.lua"))
-        .context("Failed to read config. Did you initialize your config? Try 'rmpcd init'")?;
+    let config_file = cfg_dir.join("init.lua");
+    let file = std::fs::read(&config_file).with_context(|| {
+        let init_cmd = if Paths::get().config_overridden {
+            format!("rmpcd --config {} init", cfg_dir.display())
+        } else {
+            "rmpcd init".to_owned()
+        };
+        format!(
+            "Failed to read config at '{}'. Did you initialize your config? Try '{init_cmd}'",
+            config_file.display()
+        )
+    })?;
     let lua_config: Table = lua.load(&file).eval_async().await?;
 
     Ok((lua, lua_config, plugins))
@@ -89,23 +98,6 @@ pub fn install_lib(
     install_lib!(fs);
     install_lib!(util);
     install_lib!(socket);
-
-    Ok(())
-}
-
-pub fn install_builtins(lua: &Lua) -> mlua::Result<()> {
-    macro_rules! install_builtin {
-        ($name:literal) => {
-            lua.load(include_str!(concat!("./builtin/", $name, ".lua")))
-                .set_name(concat!("#builtin/", $name, ".lua"))
-                .call::<Table>(())?;
-        };
-    }
-
-    install_builtin!("notify");
-    install_builtin!("playcount");
-    install_builtin!("lyrics");
-    install_builtin!("lastfm");
 
     Ok(())
 }
