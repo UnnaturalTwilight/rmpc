@@ -226,7 +226,9 @@ impl<'panes> PaneContainer<'panes> {
                             }
                         },
                         sort_by: match sort_by {
-                            AlbumSortMode::Name => None,
+                            AlbumSortMode::Name => {
+                                Some(vec![vec![SongProperty::Album], date_tags.clone()])
+                            }
                             AlbumSortMode::Date => {
                                 Some(vec![date_tags.clone(), vec![SongProperty::Album]])
                             }
@@ -260,7 +262,9 @@ impl<'panes> PaneContainer<'panes> {
                             }
                         },
                         sort_by: match sort_by {
-                            AlbumSortMode::Name => None,
+                            AlbumSortMode::Name => {
+                                Some(vec![vec![SongProperty::Album], date_tags.clone()])
+                            }
                             AlbumSortMode::Date => {
                                 Some(vec![date_tags.clone(), vec![SongProperty::Album]])
                             }
@@ -416,7 +420,7 @@ macro_rules! pane_call {
             Panes::ProgressBar(s) => s.$fn($($param),+),
             Panes::Header(s) => s.$fn($($param),+),
             Panes::Tabs(s) => s.$fn($($param),+),
-            Panes::TabContent => Ok(()),
+            Panes::TabContent => Ok(Default::default()),
             #[cfg(debug_assertions)]
             Panes::FrameCount(s) => s.$fn($($param),+),
             Panes::Property(s) => s.$fn($($param),+),
@@ -427,6 +431,14 @@ macro_rules! pane_call {
     }
 }
 pub(crate) use pane_call;
+
+#[derive(Default, PartialEq, Eq, Debug)]
+pub(crate) enum SongJumpResult {
+    #[default]
+    PaneCannotShowSong,
+    Found,
+    NotFound,
+}
 
 #[allow(unused_variables)]
 pub(crate) trait Pane {
@@ -473,6 +485,10 @@ pub(crate) trait Pane {
 
     fn resize(&mut self, area: Rect, ctx: &Ctx) -> Result<()> {
         Ok(())
+    }
+
+    fn jump_to_song(&mut self, song: &Song, ctx: &Ctx) -> Result<SongJumpResult> {
+        Ok(SongJumpResult::PaneCannotShowSong)
     }
 }
 

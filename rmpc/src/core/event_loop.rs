@@ -6,7 +6,11 @@ use std::{
 
 use crossbeam::channel::{Receiver, RecvTimeoutError};
 use enum_map::{EnumMap, enum_map};
-use ratatui::{Terminal, layout::Rect, prelude::Backend};
+use ratatui::{
+    Terminal,
+    layout::{Rect, Size},
+    prelude::Backend,
+};
 use rmpc_mpd::{
     commands::{IdleEvent, State},
     mpd_client::{MpdClient, SaveMode},
@@ -99,7 +103,7 @@ fn main_task<B: Backend + std::io::Write>(
         && let Some(command) = &ctx.config.on_song_change
     {
         let env = create_env(&ctx, std::iter::empty());
-        run_external(command.clone(), Vec::new(), env);
+        run_external(command.clone(), Vec::new(), false, env);
     }
 
     // Listen to changes to lyrics when enabled
@@ -156,7 +160,7 @@ fn main_task<B: Backend + std::io::Write>(
                     }
                 }
                 AppEvent::UnIgnoreIdleEvent(ev) => {
-                    events_to_ignore[ev] -= 1;
+                    events_to_ignore[ev] = events_to_ignore[ev].saturating_sub(1);
                     if events_to_ignore[ev] == 0 {
                         reconcile_pending[ev] = true;
                         let timeout = Duration::from_millis(100);
@@ -286,6 +290,7 @@ fn main_task<B: Backend + std::io::Write>(
                                 if let Err(err) = run_external_blocking(
                                     command.as_slice(),
                                     &[],
+                                    false,
                                     env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
                                 ) {
                                     log::error!(error:? = err; "Failed to run on_exit command");
@@ -615,11 +620,11 @@ fn main_task<B: Backend + std::io::Write>(
                                 .then(|| ctx.current_song().map(|s| s.file.clone()))
                                 .flatten();
 
-                            let new_song_id = new_current_song.as_ref().map(|s| s.id);
+                            ctx.set_current_song(new_current_song);
+
+                            let new_song_id = ctx.current_song().map(|s| s.id);
                             let is_new_song =
                                 new_song_id.is_some() && new_song_id != current_song_id;
-
-                            ctx.set_current_song(new_current_song);
 
                             if is_new_song {
                                 if let Some(command) = &ctx.config.on_song_change {
@@ -635,7 +640,7 @@ fn main_task<B: Backend + std::io::Write>(
                                         ));
                                     }
 
-                                    run_external(command.clone(), Vec::new(), env);
+                                    run_external(command.clone(), Vec::new(), false, env);
                                 }
                                 song_changed = true;
                                 ctx.song_played = Some(Duration::ZERO);
@@ -671,10 +676,10 @@ fn main_task<B: Backend + std::io::Write>(
                         (
                             EXTERNAL_COMMAND,
                             None,
-                            MpdQueryResult::ExternalCommand(command, args, songs),
+                            MpdQueryResult::ExternalCommand(command, args, prompt, songs),
                         ) => {
                             let songs = songs.iter().map(|s| s.file.as_str());
-                            run_external(command, args, create_env(&ctx, songs));
+                            run_external(command, args, prompt, create_env(&ctx, songs));
                         }
                         (id, target, data) => {
                             if let Err(err) = ui.on_command_finished(id, target, data, &mut ctx) {
@@ -699,6 +704,7 @@ fn main_task<B: Backend + std::io::Write>(
                     render_wanted = true;
                 }
                 AppEvent::ResizedDebounced { columns, rows } => {
+                    size = Size::new(columns, rows);
                     if let Err(err) = ui.resize(Rect::new(0, 0, columns, rows), &ctx) {
                         log::error!(error:? = err, event:?; "UI failed to handle resize event");
                     }
@@ -709,7 +715,7 @@ fn main_task<B: Backend + std::io::Write>(
                         env.push(("COLS".to_owned(), columns.to_string()));
                         env.push(("ROWS".to_owned(), rows.to_string()));
                         log::debug!("Executing on resize");
-                        run_external(cmd, Vec::new(), env);
+                        run_external(cmd, Vec::new(), false, env);
                     }
                     if let Err(err) = terminal.clear() {
                         log::error!(error:? = err; "Failed to clear terminal after a resize");
@@ -785,6 +791,7 @@ fn main_task<B: Backend + std::io::Write>(
                     }
                 }
                 AppEvent::Reconnected => {
+                    events_to_ignore.clear();
                     for ev in [
                         IdleEvent::Player,
                         IdleEvent::Playlist,

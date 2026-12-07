@@ -362,13 +362,13 @@ impl SearchPane {
                         InputModal::new(ctx).title("Enter arguments").on_confirm(
                             move |_ctx, value| {
                                 let args = args::split_command_line(value)?;
-                                run_external(command.clone(), args, env);
+                                run_external(command.clone(), args, true, env);
                                 Ok(())
                             },
                         )
                     );
                 } else {
-                    run_external(command.clone(), Vec::new(), env);
+                    run_external(command.clone(), Vec::new(), false, env);
                 }
             } else {
                 event.abandon();
@@ -542,6 +542,9 @@ impl SearchPane {
                     modal!(ctx, modal);
                 }
                 CommonAction::DeleteFromPlaylist { .. } => {}
+                CommonAction::JumpToCurrent { .. } => {
+                    event.abandon();
+                }
             }
         }
 
@@ -564,13 +567,13 @@ impl SearchPane {
                             InputModal::new(ctx).title("Enter arguments").on_confirm(
                                 move |_ctx, value| {
                                     let args = args::split_command_line(value)?;
-                                    run_external(command.clone(), args, env);
+                                    run_external(command.clone(), args, true, env);
                                     Ok(())
                                 },
                             )
                         );
                     } else {
-                        run_external(command.clone(), Vec::new(), env);
+                        run_external(command.clone(), Vec::new(), false, env);
                     }
                 }
                 _ => {
@@ -914,6 +917,9 @@ impl SearchPane {
 
                     let modal = create_delete_modal(song_paths, confirmation, ctx)?;
                     modal!(ctx, modal);
+                }
+                CommonAction::JumpToCurrent { .. } => {
+                    event.abandon();
                 }
             }
         }

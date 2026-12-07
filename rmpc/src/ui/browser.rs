@@ -33,7 +33,7 @@ use crate::{
         mpd_query::EXTERNAL_COMMAND,
     },
     ui::{
-        dirstack::{DirStack, DirStackItem, WalkDirStackItem},
+        dirstack::{DirStack, DirStackItem, Path, WalkDirStackItem},
         input::InputResultEvent,
         modals::{
             confirm_modal::{Action, ConfirmModal},
@@ -50,7 +50,7 @@ use crate::{
             },
             select_modal::SelectModal,
         },
-        panes::Pane,
+        panes::{Pane, SongJumpResult},
         widgets::browser::BrowserArea,
     },
 };
@@ -68,6 +68,25 @@ where
 {
     fn stack(&self) -> &DirStack<T, ListState>;
     fn stack_mut(&mut self) -> &mut DirStack<T, ListState>;
+
+    fn get_song_path(&mut self, song: &Song, ctx: &Ctx) -> Result<Option<Path>> {
+        Ok(None)
+    }
+
+    fn jump_to_song(&mut self, song: &Song, ctx: &Ctx) -> Result<SongJumpResult> {
+        let found = self.get_song_path(song, ctx)?.is_some_and(|path| {
+            let stack = self.stack_mut();
+            let already_selected = stack
+                .current()
+                .selected()
+                .is_some_and(|item| stack.path().join(item.as_path()) == path);
+            let scrolloff = if already_selected { usize::MAX } else { ctx.config.scrolloff };
+            stack.select_path(&path, scrolloff)
+        });
+        self.fetch_data_internal(ctx)?;
+        Ok(if found { SongJumpResult::Found } else { SongJumpResult::NotFound })
+    }
+
     fn browser_areas(&self) -> EnumMap<BrowserArea, Rect>;
     fn scrollbar_area(&self) -> Option<Rect> {
         let areas = self.browser_areas();
@@ -172,9 +191,9 @@ where
         Ok(())
     }
 
-    fn initial_playlist_name(&self, all: bool) -> Option<String> {
+    fn initial_playlist_name(&self, all: bool, ctx: &Ctx) -> Option<String> {
         if all {
-            return self.stack().path().current_dir().map(|v| v.to_owned());
+            return self.stack().previous()?.selected().map(|dir| dir.format(&[], "", ctx));
         }
 
         if !self.stack().current().marked().is_empty() {
@@ -182,7 +201,7 @@ where
         } else if let Some(selected) = self.stack().current().selected()
             && !selected.is_file()
         {
-            Some(selected.as_path().to_owned())
+            Some(selected.format(&[], "", ctx))
         } else {
             None
         }
@@ -244,7 +263,7 @@ where
                             let args = args::split_command_line(value)?;
                             ctx.query().id(EXTERNAL_COMMAND).query(move |client| {
                                 let songs = (list_songs)(client)?;
-                                Ok(MpdQueryResult::ExternalCommand(command, args, songs))
+                                Ok(MpdQueryResult::ExternalCommand(command, args, true, songs))
                             });
                             Ok(())
                         },)
@@ -252,7 +271,7 @@ where
                 } else {
                     ctx.query().id(EXTERNAL_COMMAND).query(move |client| {
                         let songs = (list_songs)(client)?;
-                        Ok(MpdQueryResult::ExternalCommand(command, Vec::new(), songs))
+                        Ok(MpdQueryResult::ExternalCommand(command, Vec::new(), false, songs))
                     });
                 }
             }
@@ -765,7 +784,7 @@ where
 
                 let modal = create_save_modal(
                     song_paths,
-                    self.initial_playlist_name(all),
+                    self.initial_playlist_name(all, ctx),
                     duplicates_strategy,
                     ctx,
                 )?;
@@ -799,6 +818,9 @@ where
 
                 let modal = create_delete_modal(song_paths, confirmation, ctx)?;
                 modal!(ctx, modal);
+            }
+            CommonAction::JumpToCurrent { .. } => {
+                event.abandon();
             }
         }
 
@@ -866,7 +888,7 @@ where
                 }
 
                 let songs_in_items_clone = list_songs_in_items.clone();
-                let initial_playlist_name = self.initial_playlist_name(false);
+                let initial_playlist_name = self.initial_playlist_name(false, ctx);
                 section.add_item("Create playlist", move |ctx| {
                     modal!(
                         ctx,
