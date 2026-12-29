@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use anyhow::Result;
 use rmpc_mpd::{
@@ -14,6 +11,8 @@ use tokio::{
         RwLock,
         mpsc::{UnboundedReceiver, UnboundedSender},
     },
+    task::JoinHandle,
+    time::MissedTickBehavior,
 };
 use tracing::{error, info, trace, warn};
 
@@ -30,8 +29,6 @@ use crate::{
     mpd_ext::MpdExt,
     mpris::Change,
 };
-
-static IS_PLAYING: AtomicBool = AtomicBool::new(false);
 
 #[allow(clippy::too_many_arguments)]
 pub async fn init(
@@ -50,8 +47,9 @@ pub async fn init(
         tokio::spawn(async move { plugin::init_plugin_loop(rx, plugin_store).await });
     tx.send_safe(PluginsEvent::Start);
 
+    let mut poll_task = None;
     let initially_playing = ctx.read().await.status.state == State::Play;
-    set_playing(initially_playing, &client, &app_ev_tx, &mut inhibitor).await;
+    set_playing(initially_playing, &client, &app_ev_tx, &mut inhibitor, &mut poll_task).await;
 
     let mut change_buffer = Vec::new();
 
@@ -74,7 +72,13 @@ pub async fn init(
 
         match ev {
             AppEvent::StatusUpdate(new_status) => {
-                let song = client.run(|c| c.get_current_song()).await?;
+                let song = match client.run(|c| c.get_current_song()).await {
+                    Ok(song) => song,
+                    Err(err) => {
+                        error!(err = ?err, "Failed to get current song");
+                        continue;
+                    }
+                };
                 let mut album_art_changed = false;
                 let mut album_art = None;
 
@@ -98,7 +102,11 @@ pub async fn init(
                             album_art_changed = true;
                             client
                                 .run(move |c| c.find_album_art(&uri, AlbumArtOrder::EmbeddedFirst))
-                                .await?
+                                .await
+                                .unwrap_or_else(|err| {
+                                    error!(err = ?err, "Failed to get album art");
+                                    None
+                                })
                         } else {
                             None
                         };
@@ -110,6 +118,16 @@ pub async fn init(
                     }
 
                     change_buffer.push(Change::Metadata);
+                }
+
+                if ro_status.volume != new_status.volume {
+                    change_buffer.push(Change::Volume);
+                }
+                if ro_status.repeat != new_status.repeat || ro_status.single != new_status.single {
+                    change_buffer.push(Change::LoopStatus);
+                }
+                if ro_status.random != new_status.random {
+                    change_buffer.push(Change::Shuffle);
                 }
 
                 if ro_status.state != new_status.state {
@@ -124,6 +142,7 @@ pub async fn init(
                         &client,
                         &app_ev_tx,
                         &mut inhibitor,
+                        &mut poll_task,
                     )
                     .await;
                 }
@@ -144,13 +163,26 @@ pub async fn init(
             }
             AppEvent::Idle(events) => {
                 for ev in events {
+                    tx.send_safe(PluginsEvent::Idle { event: ev });
                     match ev {
                         IdleEvent::Player => {
-                            let new_status = client.run(|c| c.get_status()).await?;
+                            let new_status = match client.run(|c| c.get_status()).await {
+                                Ok(status) => status,
+                                Err(err) => {
+                                    error!(err = ?err, "Failed to get status after player event");
+                                    continue;
+                                }
+                            };
                             app_ev_tx.send_safe(AppEvent::StatusUpdate(new_status));
                         }
                         IdleEvent::Options => {
-                            let new_status = client.run(|c| c.get_status()).await?;
+                            let new_status = match client.run(|c| c.get_status()).await {
+                                Ok(status) => status,
+                                Err(err) => {
+                                    error!(err = ?err, "Failed to get status after options event");
+                                    continue;
+                                }
+                            };
 
                             let (old_repeat, old_single, old_random) = {
                                 let mut state = ctx.write().await;
@@ -176,7 +208,13 @@ pub async fn init(
                             }
                         }
                         IdleEvent::Mixer => {
-                            let new_status = client.run(|c| c.get_status()).await?;
+                            let new_status = match client.run(|c| c.get_status()).await {
+                                Ok(status) => status,
+                                Err(err) => {
+                                    error!(err = ?err, "Failed to get status after mixer event");
+                                    continue;
+                                }
+                            };
                             let old_volume = ctx.read().await.status.volume;
                             ctx.write().await.status.volume = new_status.volume;
 
@@ -187,15 +225,16 @@ pub async fn init(
                             }
                         }
                         IdleEvent::Playlist => {
-                            let new_queue = client.run(|c| c.playlist_info()).await?;
-                            ctx.write().await.queue = new_queue.unwrap_or_default();
-                            if let Some(tx) = &mpris_tx {
-                                tx.send_safe(Change::Queue);
-                            }
+                            refresh_queue(&client, &ctx, mpris_tx.as_ref()).await;
                         }
                         IdleEvent::Message => {
-                            let messages =
-                                client.run(|c| c.read_messages()).await?.0.into_iter().collect();
+                            let messages = match client.run(|c| c.read_messages()).await {
+                                Ok(messages) => messages.0,
+                                Err(err) => {
+                                    error!(err = ?err, "Failed to read messages");
+                                    continue;
+                                }
+                            };
                             tx.send_safe(PluginsEvent::Messages { messages });
                         }
                         ev => {
@@ -203,17 +242,20 @@ pub async fn init(
                             client.skip_to_idle();
                         }
                     }
-
-                    tx.send_safe(PluginsEvent::Idle { event: ev });
                 }
             }
             AppEvent::Reconnected => {
                 tx.send_safe(PluginsEvent::Reconnect);
+                match client.run(|c| c.get_status()).await {
+                    Ok(status) => app_ev_tx.send_safe(AppEvent::StatusUpdate(status)),
+                    Err(err) => error!(err = ?err, "Failed to get status after reconnect"),
+                }
+                refresh_queue(&client, &ctx, mpris_tx.as_ref()).await;
             }
         }
     }
 
-    inhibitor.set(false).await;
+    set_playing(false, &client, &app_ev_tx, &mut inhibitor, &mut poll_task).await;
 
     trace!("Waiting for plugin loop to finish...");
 
@@ -222,38 +264,53 @@ pub async fn init(
     Ok(())
 }
 
+async fn refresh_queue(
+    client: &Arc<AsyncClient>,
+    ctx: &Arc<RwLock<Ctx>>,
+    mpris_tx: Option<&UnboundedSender<Change>>,
+) {
+    match client.run(|c| c.playlist_info()).await {
+        Ok(queue) => {
+            ctx.write().await.queue = queue.unwrap_or_default();
+            if let Some(tx) = mpris_tx {
+                tx.send_safe(Change::Queue);
+            }
+        }
+        Err(err) => error!(err = ?err, "Failed to get queue"),
+    }
+}
+
 async fn set_playing(
     playing: bool,
     client: &Arc<AsyncClient>,
     tx: &UnboundedSender<AppEvent>,
     inhibitor: &mut IdleInhibitor,
+    poll_task: &mut Option<JoinHandle<()>>,
 ) {
+    if let Some(task) = poll_task.take() {
+        task.abort();
+    }
     if playing {
-        start_update_loop(client.clone(), tx.clone());
-    } else {
-        IS_PLAYING.store(false, Ordering::Relaxed);
+        *poll_task = Some(start_update_loop(client.clone(), tx.clone()));
     }
     inhibitor.set(playing).await;
 }
 
-pub fn start_update_loop(client: Arc<AsyncClient>, tx: UnboundedSender<AppEvent>) {
-    IS_PLAYING.store(true, Ordering::Relaxed);
+pub fn start_update_loop(
+    client: Arc<AsyncClient>,
+    tx: UnboundedSender<AppEvent>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            if !IS_PLAYING.load(Ordering::Relaxed) {
-                break;
-            }
             trace!("Tick: checking status...");
 
             match client.run(|c| c.get_status()).await {
                 Ok(s) => tx.send_safe(AppEvent::StatusUpdate(s.clone())),
-                Err(err) => {
-                    error!(err = ?err, "Failed to get status in tick");
-                    break;
-                }
+                Err(err) => error!(err = ?err, "Failed to get status in tick"),
             }
         }
-    });
+    })
 }

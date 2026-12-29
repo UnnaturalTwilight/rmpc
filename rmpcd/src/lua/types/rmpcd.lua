@@ -1,12 +1,15 @@
----@alias IdleEvent "player" | "mixer" | "options" | "playlist" | "database" | "update" | "stored_playlist" | "sticker" | "subscription" | "shelf"
+---@alias IdleEvent "player" | "mixer" | "options" | "playlist" | "database" | "update" | "stored_playlist" | "sticker" | "subscription" | "output" | "partition" | "message" | "neighbor" | "mount"
 
 ---@class RmpcdGlobal
+---@field version string Current rmpcd version
 ---@field install fun(path: string): RmpcdPluginHandle<table>
 ---@field install fun(spec: RmpcdPluginSpec): RmpcdPluginHandle<table>
 
 ---@class RmpcdPluginSpec
 ---@field url string
----@field branch string | nil
+---@field branch string | nil Branch to follow
+---@field tag string | nil Tag to pin the plugin to
+---@field commit string | nil Commit sha (at least 7 characters) to pin the plugin to
 
 ---@generic Args
 ---@class RmpcdPluginHandle<Args>
@@ -35,3 +38,4 @@ rmpcd = rmpcd
 ---@field mpris_identity string | nil Player name shown by MPRIS clients. Defaults to "Music Player Daemon", or "Music Player Daemon (<instance>)" when started with `--instance`.
 ---@field inhibit_idle boolean | nil Prevent the system from going idle while MPD is playing.
 ---@field subscribed_channels string[] | nil
+---@field enable_keepalive boolean | nil Enable TCP keepalive on the MPD socket. Defaults to true.
